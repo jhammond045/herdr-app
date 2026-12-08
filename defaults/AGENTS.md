@@ -1063,6 +1063,12 @@ What's about the user, never a look:
   pane's right edge (default `true`). It shows only when the pane has
   scrollback — never on the alternate screen (editors, pagers) — and
   drags to move through it.
+- `terminal_smooth_scroll`: `false` turns off gliding scroll in full-screen
+  programs that scroll themselves (Claude Code's fullscreen mode, pagers,
+  editors; default `true`). The pane learns which rows such a program moves
+  and shows lines it has already seen before the program's redraw arrives;
+  it always ends on exactly what the program drew. Programs still get the
+  same wheel reports or arrow keys.
 - `telemetry`: `false` stops anonymous usage data and deletes what wasn't
   sent (on when absent; Settings → Privacy shows each report word for
   word, and `telemetry()` in mods). Once a day the app sends counts:

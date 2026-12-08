@@ -2,6 +2,7 @@
 //! with GPUI, keys and mouse encoded by libghostty-vt and sent back.
 
 mod drag_paths;
+mod smooth_scroll;
 
 use crate::hc::{Core, Stream};
 use crate::vt::{self, CursorShape, Rgb, Select, Vt};
@@ -189,6 +190,8 @@ struct Grid {
     painted: Vec<(Rc<Vec<vt::Cell>>, Vec<RowOp>, Option<usize>)>,
     /// Font size, cell size, cell font, bold weight, loaded fonts, `font_ligatures`, and `terminal_rtl` used to draw.
     painted_with: (u32, Size<Pixels>, Font, u16, u64, bool, bool),
+    /// Gliding between rows in full-screen programs that scroll themselves.
+    smooth: smooth_scroll::SmoothScroll,
 }
 
 pub struct TerminalView {
@@ -442,6 +445,7 @@ impl TerminalView {
                 track: None,
                 painted: Vec::new(),
                 painted_with: (0, Size::default(), font(""), 0, 0, false, false),
+                smooth: Default::default(),
             })),
             focus: cx.focus_handle(),
             was_focused: false,
@@ -1255,8 +1259,19 @@ impl TerminalView {
         cx.stop_propagation();
         let mut g = self.grid.borrow_mut();
         let steps = scroll_delta_steps(&mut self.scrolled, ev.delta, ev.touch_phase, g.cell, g.vt.cols, g.vt.rows, crate::settings::get().terminal_scroll_speed);
+        if g.vt.alt_screen() {
+            // The program scrolls itself: what it is sent (up is positive
+            // here, down there), and a trackpad's way to its next step.
+            let precise = matches!(ev.delta, ScrollDelta::Pixels(_));
+            let toward_next = if precise { -self.scrolled.y.fract() } else { 0.0 };
+            g.smooth.input(-steps.y, toward_next, precise, Instant::now());
+        }
         let n = steps.y.unsigned_abs() as usize;
         if steps.x == 0 && n == 0 {
+            if g.vt.alt_screen() {
+                // Part of a step moves the picture, not the program.
+                cx.notify();
+            }
             return;
         }
         let up = steps.y > 0;
@@ -2857,7 +2872,9 @@ fn paint_size_hatch(pane: Bounds<Pixels>, content: Bounds<Pixels>, window: &mut 
     }
 }
 
-fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, frame: Option<vt::Frame>, window: &mut Window, cx: &mut App) {
+/// Paints the terminal; returns whether it should be painted again next
+/// frame (the picture is gliding between rows).
+fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, frame: Option<vt::Frame>, window: &mut Window, cx: &mut App) -> bool {
     #[derive(PartialEq)]
     enum ImageLayer {
         BelowBackground,
@@ -2906,7 +2923,19 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
         }
     }
     g.images.retain(|k, _| keep.contains(k));
-    let link_spans = g.link_spans.clone();
+    // A full-screen program that scrolls itself glides between rows. Anything
+    // drawn by screen position (a selection, find matches, images) keeps the
+    // frame as it is.
+    let now = Instant::now();
+    let smooth = frame.alt_screen
+        && crate::settings::get().terminal_smooth_scroll
+        && !cx.reduce_motion()
+        && placements.is_empty()
+        && frame.search_spans.is_empty()
+        && g.vt.selection_positions().is_none();
+    let shifted = if smooth { g.smooth.frame(&frame.rows, now) } else { g.smooth.reset(); None };
+    let busy = smooth && g.smooth.busy(now);
+    let link_spans = if shifted.is_some() { Vec::new() } else { g.link_spans.clone() };
     let marked = g.marked.clone();
     drop(g);
 
@@ -2972,8 +3001,9 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     if grid.borrow().painted_with != with || frame.all {
         painted.clear();
     }
-    painted.truncate(frame.rows.len());
-    for (y, row) in frame.rows.iter().enumerate() {
+    let rows = shifted.as_ref().map_or(&frame.rows, |s| &s.rows);
+    painted.truncate(rows.len());
+    for (y, row) in rows.iter().enumerate() {
         let column = cursor.filter(|(_, cy)| *cy as usize == y).map(|(x, _)| x as usize);
         if frame.all || painted.get(y).is_none_or(|(r, _, c)| !Rc::ptr_eq(r, row) || *c != column) {
             let ops = row_ops(row, cell, column, window);
@@ -2985,19 +3015,36 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
         }
     }
 
+    // Rows of a gliding region sit part of a row (whole device pixels) off
+    // their place and are clipped to the region; the others are where they are.
+    let row_top = |y: usize| match &shifted {
+        Some(s) => {
+            let whole = s.tops[y].ceil();
+            origin.y + cell.height * whole + px((f32::from(cell.height) * (s.tops[y] - whole) * scale).round() / scale)
+        }
+        None => origin.y + cell.height * y as f32,
+    };
+    let row_mask = |y: usize| {
+        let s = shifted.as_ref().filter(|s| s.moves(y))?;
+        let (top, bottom) = (origin.y + cell.height * s.region.start as f32, origin.y + cell.height * s.region.end as f32);
+        Some(ContentMask { bounds: Bounds::from_corners(point(bounds.left(), snap(top)), point(bounds.right(), snap(bottom))) })
+    };
     let mut selection = Vec::new();
     for (y, (_, ops, _)) in painted.iter().enumerate() {
-        for op in ops {
-            if let RowOp::Bg { from, to, color, selected } = op {
-                let b = Bounds::new(at(*from, y), size(cell.width * (to - from) as f32, cell.height));
-                let quad = fill(snap_box(b), *color);
-                if *selected {
-                    selection.push(quad);
-                } else {
-                    window.paint_quad(quad);
+        let at = |x: usize, _: usize| point(origin.x + cell.width * x as f32, row_top(y));
+        window.with_content_mask(row_mask(y), |window| {
+            for op in ops {
+                if let RowOp::Bg { from, to, color, selected } = op {
+                    let b = Bounds::new(at(*from, y), size(cell.width * (to - from) as f32, cell.height));
+                    let quad = fill(snap_box(b), *color);
+                    if *selected {
+                        selection.push(quad);
+                    } else {
+                        window.paint_quad(quad);
+                    }
                 }
             }
-        }
+        });
     }
     paint_images(ImageLayer::BelowText, window);
 
@@ -3029,64 +3076,67 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
         }
     }
     for (y, (_, ops, _)) in painted.iter().enumerate() {
-        for op in ops {
-            match op {
-                RowOp::Bg { .. } => {}
-                RowOp::Sprite { x, text, color } => crate::sprites::paint(text, Bounds::new(at(*x, y), cell), *color, window),
-                RowOp::Icon { x, offset, font, glyph, size, color } => {
-                    let _ = window.paint_glyph(at(*x, y) + *offset, *font, *glyph, *size, *color);
-                }
-                RowOp::Text { x, line } => {
-                    paint_cell_text(line, at(*x, y), metrics, window, cx);
-                }
-                RowOp::Decoration { from, to, underline, strike } => {
-                    let width = cell.width * (to - from) as f32;
-                    let line = |offset: Pixels, thickness: Pixels| snap_box(Bounds::new(at(*from, y) + point(px(0.0), offset), size(width, thickness)));
-                    let (top, thick) = (metrics.underline, metrics.underline_thickness);
-                    match *underline {
-                        None => {}
-                        Some((vt::Underline::Single, color)) => window.paint_quad(fill(line(top, thick), color)),
-                        Some((vt::Underline::Double, color)) => {
-                            // A line above and a line below where the single one is, as Ghostty draws it.
-                            let top = top.min(cell.height - thick * 2.0);
-                            window.paint_quad(fill(line(top - thick, thick), color));
-                            window.paint_quad(fill(line(top + thick, thick), color));
-                        }
-                        Some((vt::Underline::Curly, color)) => {
-                            // GPUI's wave is three thicknesses tall, around its middle.
-                            let offset = (top - thick).min(cell.height - thick * 3.0);
-                            let style = UnderlineStyle { thickness: thick, color: Some(color), wavy: true };
-                            window.paint_underline(at(*from, y) + point(px(0.0), offset), width, &style);
-                        }
-                        Some((vt::Underline::Dotted, color)) => {
-                            // Dots wider than the line and about a dot apart, at least one a cell, as Ghostty draws them.
-                            let (width, radius) = (f32::from(cell.width) * scale, std::f32::consts::FRAC_1_SQRT_2 * f32::from(thick) * scale);
-                            let count = (width / (4.0 * radius)).ceil().min((width / (3.0 * radius)).floor()).min((width / (2.0 * radius + 1.0)).floor()).max(1.0);
-                            let (step, dot) = (cell.width / count, px(2.0 * radius / scale));
-                            let offset = (top + (thick - dot) / 2.0).min(cell.height - dot);
-                            for i in 0..(to - from) * count as usize {
-                                let b = Bounds::new(at(*from, y) + point(step * (i as f32 + 0.5) - dot / 2.0, offset), size(dot, dot));
-                                window.paint_quad(fill(b, color).corner_radii(dot / 2.0));
+        let at = |x: usize, _: usize| point(origin.x + cell.width * x as f32, row_top(y));
+        window.with_content_mask(row_mask(y), |window| {
+            for op in ops {
+                match op {
+                    RowOp::Bg { .. } => {}
+                    RowOp::Sprite { x, text, color } => crate::sprites::paint(text, Bounds::new(at(*x, y), cell), *color, window),
+                    RowOp::Icon { x, offset, font, glyph, size, color } => {
+                        let _ = window.paint_glyph(at(*x, y) + *offset, *font, *glyph, *size, *color);
+                    }
+                    RowOp::Text { x, line } => {
+                        paint_cell_text(line, at(*x, y), metrics, window, cx);
+                    }
+                    RowOp::Decoration { from, to, underline, strike } => {
+                        let width = cell.width * (to - from) as f32;
+                        let line = |offset: Pixels, thickness: Pixels| snap_box(Bounds::new(at(*from, y) + point(px(0.0), offset), size(width, thickness)));
+                        let (top, thick) = (metrics.underline, metrics.underline_thickness);
+                        match *underline {
+                            None => {}
+                            Some((vt::Underline::Single, color)) => window.paint_quad(fill(line(top, thick), color)),
+                            Some((vt::Underline::Double, color)) => {
+                                // A line above and a line below where the single one is, as Ghostty draws it.
+                                let top = top.min(cell.height - thick * 2.0);
+                                window.paint_quad(fill(line(top - thick, thick), color));
+                                window.paint_quad(fill(line(top + thick, thick), color));
                             }
-                        }
-                        Some((vt::Underline::Dashed, color)) => {
-                            // In every cell a dash, a gap, and the start of the next dash, as Ghostty draws it.
-                            let width = f32::from(cell.width) * scale;
-                            let dash = (width / 3.0).floor() + 1.0;
-                            for x in *from..*to {
-                                for (start, len) in [(0.0, dash.min(width)), (2.0 * dash, (width - 2.0 * dash).max(0.0))] {
-                                    let b = Bounds::new(at(x, y) + point(px(start / scale), top), size(px(len / scale), thick));
-                                    window.paint_quad(fill(snap_box(b), color));
+                            Some((vt::Underline::Curly, color)) => {
+                                // GPUI's wave is three thicknesses tall, around its middle.
+                                let offset = (top - thick).min(cell.height - thick * 3.0);
+                                let style = UnderlineStyle { thickness: thick, color: Some(color), wavy: true };
+                                window.paint_underline(at(*from, y) + point(px(0.0), offset), width, &style);
+                            }
+                            Some((vt::Underline::Dotted, color)) => {
+                                // Dots wider than the line and about a dot apart, at least one a cell, as Ghostty draws them.
+                                let (width, radius) = (f32::from(cell.width) * scale, std::f32::consts::FRAC_1_SQRT_2 * f32::from(thick) * scale);
+                                let count = (width / (4.0 * radius)).ceil().min((width / (3.0 * radius)).floor()).min((width / (2.0 * radius + 1.0)).floor()).max(1.0);
+                                let (step, dot) = (cell.width / count, px(2.0 * radius / scale));
+                                let offset = (top + (thick - dot) / 2.0).min(cell.height - dot);
+                                for i in 0..(to - from) * count as usize {
+                                    let b = Bounds::new(at(*from, y) + point(step * (i as f32 + 0.5) - dot / 2.0, offset), size(dot, dot));
+                                    window.paint_quad(fill(b, color).corner_radii(dot / 2.0));
+                                }
+                            }
+                            Some((vt::Underline::Dashed, color)) => {
+                                // In every cell a dash, a gap, and the start of the next dash, as Ghostty draws it.
+                                let width = f32::from(cell.width) * scale;
+                                let dash = (width / 3.0).floor() + 1.0;
+                                for x in *from..*to {
+                                    for (start, len) in [(0.0, dash.min(width)), (2.0 * dash, (width - 2.0 * dash).max(0.0))] {
+                                        let b = Bounds::new(at(x, y) + point(px(start / scale), top), size(px(len / scale), thick));
+                                        window.paint_quad(fill(snap_box(b), color));
+                                    }
                                 }
                             }
                         }
-                    }
-                    if let Some(color) = *strike {
-                        window.paint_quad(fill(line(metrics.strike, metrics.strike_thickness), color));
+                        if let Some(color) = *strike {
+                            window.paint_quad(fill(line(metrics.strike, metrics.strike_thickness), color));
+                        }
                     }
                 }
             }
-        }
+        });
     }
     {
         let mut g = grid.borrow_mut();
@@ -3109,7 +3159,9 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
 
     paint_images(ImageLayer::AboveText, window);
 
-    if let Some(cur) = frame.cursor {
+    // A cursor in a gliding region would sit on the wrong text: it shows again
+    // when the picture settles.
+    if let Some(cur) = frame.cursor.filter(|c| !shifted.as_ref().is_some_and(|s| s.moves(c.y as usize))) {
         let (x, y) = (cur.x as usize, cur.y as usize);
         // The cursor stays on its logical cell, wherever that shows.
         let shown = visual_row(y);
@@ -3190,6 +3242,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
             g.track = Some(lane);
         }
     }
+    busy
 }
 
 /// OS text input (AltGr, Pinyin, Japanese, Korean, dead keys) types here.
@@ -3298,6 +3351,7 @@ impl Render for TerminalView {
         let grid_paint = self.grid.clone();
         let fit_view = cx.entity().downgrade();
         let selection_view = fit_view.clone();
+        let glide_view = fit_view.clone();
         let (input_focus, input_view) = (self.focus.clone(), cx.entity());
         let ended = self.ended.clone().or_else(|| self.lost.then(|| "reconnecting to core…".to_owned()));
         let search_input = self.search_open.then(|| self.search_input.clone()).flatten();
@@ -3446,9 +3500,15 @@ impl Render for TerminalView {
                         (grid.frame_for_padding(), content, foreign)
                     },
                     move |bounds, (frame, content, foreign), window, cx| {
-                        window.with_content_mask(Some(ContentMask { bounds: content }), |window| {
-                            paint_grid(content, &grid_paint, focused, frame, window, cx);
+                        let gliding = window.with_content_mask(Some(ContentMask { bounds: content }), |window| {
+                            paint_grid(content, &grid_paint, focused, frame, window, cx)
                         });
+                        if gliding {
+                            let view = glide_view.clone();
+                            window.on_next_frame(move |_, cx| {
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            });
+                        }
                         if foreign {
                             paint_size_hatch(bounds, content, window);
                         }
@@ -4706,6 +4766,79 @@ mod tests {
         assert!(!cache.request(Some(second)));
         assert!(cache.request(None));
         assert!(cache.resolved.is_none());
+    }
+
+    #[gpui::test]
+    fn full_screen_programs_glide_between_rows_and_end_on_their_frame(cx: &mut gpui::TestAppContext) {
+        use super::*;
+
+        cx.update(gpui_base::init);
+        let (terminal, cx) = cx.add_window_view(|_, cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 20), cx));
+        cx.run_until_parked();
+        // A program that scrolls its own text above two fixed rows, as
+        // Claude Code's fullscreen mode does: every other line has text.
+        let screen = |top: usize| {
+            let mut out = String::new();
+            for y in 0..9 {
+                let n = top + y;
+                let text = if n % 2 == 0 { format!("line {n:03}") } else { String::new() };
+                out += &format!("\x1b[{};1H\x1b[2K{text}", y + 1);
+            }
+            out + "\x1b[10;1H\x1b[2K> prompt\x1b[11;1H\x1b[2Kstatus"
+        };
+        let text = |row: &[vt::Cell]| row.iter().map(|c| if c.text.is_empty() { " " } else { c.text.as_str() }).collect::<String>().trim_end().to_owned();
+        let wheel = |rows: f32, cell: Size<Pixels>| ScrollEvent { delta: ScrollDelta::Pixels(point(px(0.), cell.height * rows)), ..Default::default() };
+        let paint = |cx: &mut VisualTestContext| {
+            terminal.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        };
+        terminal.update_in(cx, |terminal, _, _| {
+            let mut g = terminal.grid.borrow_mut();
+            g.channel = Some(7);
+            g.vt.write(format!("\x1b[?1049h\x1b[?1003h\x1b[?1006h{}", screen(40)).as_bytes());
+        });
+        paint(cx);
+        // Up three lines, the program answering each.
+        for top in [39, 38, 37] {
+            terminal.update_in(cx, |terminal, window, cx| {
+                let cell = terminal.grid.borrow().cell;
+                terminal.scroll(&wheel(1.0, cell), window, cx);
+                assert!(terminal.typed_at.replace(None).is_some(), "the program gets the wheel");
+                terminal.grid.borrow_mut().vt.write(screen(top).as_bytes());
+            });
+            paint(cx);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        paint(cx);
+        let rows = terminal.read_with(cx, |terminal, _| terminal.grid.borrow().vt.rows as usize);
+        terminal.read_with(cx, |terminal, _| assert_eq!(terminal.grid.borrow().painted.len(), rows, "settled"));
+        // Half a row down on a trackpad: nothing for the program yet, but the
+        // text moves, showing part of the line below it, already seen.
+        terminal.update_in(cx, |terminal, window, cx| {
+            let cell = terminal.grid.borrow().cell;
+            terminal.scroll(&ScrollEvent { touch_phase: TouchPhase::Started, ..wheel(0.0, cell) }, window, cx);
+            terminal.scroll(&wheel(-0.5, cell), window, cx);
+            assert!(terminal.typed_at.get().is_none(), "half a step sends nothing");
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| {
+            let g = terminal.grid.borrow();
+            assert_eq!(g.painted.len(), rows + 1, "the region's next line shows partly");
+            assert_eq!(text(&g.painted[rows].0), "line 046");
+            assert_eq!(text(&g.painted[1].0), "line 038");
+            assert_eq!(text(&g.painted[9].0), "> prompt", "fixed rows stay");
+        });
+        // Let go: the picture eases back to exactly the program's frame.
+        std::thread::sleep(Duration::from_millis(500));
+        paint(cx);
+        terminal.read_with(cx, |terminal, _| {
+            let mut g = terminal.grid.borrow_mut();
+            assert_eq!(g.painted.len(), rows);
+            let frame = g.vt.frame();
+            for y in 0..rows {
+                assert!(Rc::ptr_eq(&g.painted[y].0, &frame.rows[y]) || text(&g.painted[y].0) == text(&frame.rows[y]), "row {y}");
+            }
+        });
     }
 
     #[gpui::test]
