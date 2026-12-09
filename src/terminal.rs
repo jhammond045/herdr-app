@@ -1258,7 +1258,10 @@ impl TerminalView {
     fn scroll(&mut self, ev: &ScrollEvent, _w: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         let mut g = self.grid.borrow_mut();
-        let steps = scroll_delta_steps(&mut self.scrolled, ev.delta, ev.touch_phase, g.cell, g.vt.cols, g.vt.rows, crate::settings::get().terminal_scroll_speed);
+        // A program seen scrolling itself gets a step only for a whole row of
+        // finger travel either way: small turns back send nothing.
+        let whole_turns = g.vt.alt_screen() && g.smooth.tracking();
+        let steps = scroll_delta_steps(&mut self.scrolled, ev.delta, ev.touch_phase, g.cell, g.vt.cols, g.vt.rows, crate::settings::get().terminal_scroll_speed, whole_turns);
         if g.vt.alt_screen() {
             // The program scrolls itself: what it is sent (up is positive
             // here, down there), and a trackpad's way to its next step.
@@ -1879,7 +1882,7 @@ fn local(g: &Grid, p: Point<Pixels>) -> (f32, f32) {
     (f32::from(p.x - g.origin.x).max(0.0), f32::from(p.y - g.origin.y).max(0.0))
 }
 
-fn scroll_delta_steps(scrolled: &mut Point<f32>, delta: ScrollDelta, phase: TouchPhase, cell: Size<Pixels>, cols: u16, rows: u16, speed: f32) -> Point<i32> {
+fn scroll_delta_steps(scrolled: &mut Point<f32>, delta: ScrollDelta, phase: TouchPhase, cell: Size<Pixels>, cols: u16, rows: u16, speed: f32, whole_turns: bool) -> Point<i32> {
     let lines = match delta {
         // As in Ghostty, a sideways notch moves one column; a vertical one, three lines.
         ScrollDelta::Lines(p) if cfg!(target_os = "macos") => {
@@ -1887,12 +1890,12 @@ fn scroll_delta_steps(scrolled: &mut Point<f32>, delta: ScrollDelta, phase: Touc
                 return point(macos_wheel_steps(p.x) / 3, macos_wheel_steps(p.y));
             }
             let y = if p.y == 0.0 { 0.0 } else { p.y.signum() * p.y.abs().max(1.0) * 3.0 * speed };
-            return point(macos_wheel_steps(p.x) / 3, scroll_steps(&mut scrolled.y, phase, y, rows as f32));
+            return point(macos_wheel_steps(p.x) / 3, scroll_steps(&mut scrolled.y, phase, y, rows as f32, whole_turns));
         },
         ScrollDelta::Lines(p) => p,
         ScrollDelta::Pixels(p) => point(p.x / cell.width, p.y / cell.height),
     };
-    point(scroll_steps(&mut scrolled.x, phase, lines.x, cols as f32), scroll_steps(&mut scrolled.y, phase, lines.y * speed, rows as f32))
+    point(scroll_steps(&mut scrolled.x, phase, lines.x, cols as f32, false), scroll_steps(&mut scrolled.y, phase, lines.y * speed, rows as f32, whole_turns))
 }
 
 fn scroll_mouse_bytes(vt: &mut Vt, steps: Point<i32>, mods: Modifiers, x: f32, y: f32, size: (u32, u32, f32, f32)) -> Vec<u8> {
@@ -1912,11 +1915,18 @@ fn scroll_mouse_bytes(vt: &mut Vt, steps: Point<i32>, mods: Modifiers, x: f32, y
 /// Whole lines to scroll for one scroll event. A touchpad sends many small
 /// moves: they add up to a line before one scrolls (as in Zed), and each
 /// gesture starts from nothing. Kept under a screen, so turning back is quick.
-fn scroll_steps(scrolled: &mut f32, phase: TouchPhase, lines: f32, rows: f32) -> i32 {
+/// With `whole_turns`, what is left is under a line either way, so turning
+/// back also takes a whole line.
+fn scroll_steps(scrolled: &mut f32, phase: TouchPhase, lines: f32, rows: f32, whole_turns: bool) -> i32 {
     match phase {
         TouchPhase::Started => {
             *scrolled = 0.0;
             0
+        }
+        TouchPhase::Moved if whole_turns => {
+            let total = scrolled.fract() + lines;
+            *scrolled = total.fract();
+            total.trunc() as i32
         }
         TouchPhase::Moved => {
             let before = scrolled.trunc() as i32;
@@ -4808,7 +4818,9 @@ mod tests {
             });
             paint(cx);
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // Long enough that turning around isn't taken for jitter (Claude
+        // Code ignores a quick turn, so the pane doesn't show one).
+        std::thread::sleep(Duration::from_millis(1500));
         paint(cx);
         let rows = terminal.read_with(cx, |terminal, _| terminal.grid.borrow().vt.rows as usize);
         terminal.read_with(cx, |terminal, _| assert_eq!(terminal.grid.borrow().painted.len(), rows, "settled"));
@@ -5705,7 +5717,7 @@ mod tests {
             let mut vt = Vt::new(80, 24);
             vt.write(b"\x1b[?1000h\x1b[?1006h");
             for count in expected {
-                let steps = super::scroll_delta_steps(&mut scrolled, delta, TouchPhase::Moved, cell, 80, 24, 0.5);
+                let steps = super::scroll_delta_steps(&mut scrolled, delta, TouchPhase::Moved, cell, 80, 24, 0.5, false);
                 assert_eq!(steps, point(0, count));
                 assert_eq!(super::scroll_mouse_bytes(&mut vt, steps, Modifiers::default(), 15.0, 25.0, (80, 24, 10.0, 20.0)),
                     b"\x1b[<64;2;2M".repeat(count as usize));
@@ -5713,8 +5725,8 @@ mod tests {
         }
         // Ghostty's multiplier affects the vertical axis only.
         let mut scrolled = point(0.0, 0.0);
-        assert_eq!(super::scroll_delta_steps(&mut scrolled, ScrollDelta::Lines(point(1.0, 0.0)), TouchPhase::Moved, cell, 80, 24, 0.5), point(1, 0));
-        assert_eq!(super::scroll_delta_steps(&mut scrolled, ScrollDelta::Pixels(point(px(10.0), px(-40.0))), TouchPhase::Moved, cell, 80, 24, 0.5), point(1, -1));
+        assert_eq!(super::scroll_delta_steps(&mut scrolled, ScrollDelta::Lines(point(1.0, 0.0)), TouchPhase::Moved, cell, 80, 24, 0.5, false), point(1, 0));
+        assert_eq!(super::scroll_delta_steps(&mut scrolled, ScrollDelta::Pixels(point(px(10.0), px(-40.0))), TouchPhase::Moved, cell, 80, 24, 0.5, false), point(1, -1));
     }
 
     #[test]
@@ -5739,12 +5751,30 @@ mod tests {
     fn touchpad_moves_add_up_to_whole_lines() {
         use gpui::TouchPhase::*;
         let mut s = 0.0;
-        assert_eq!(super::scroll_steps(&mut s, Started, 0.0, 40.0), 0);
-        let total: i32 = (0..12).map(|_| super::scroll_steps(&mut s, Moved, 0.25, 40.0)).sum();
+        assert_eq!(super::scroll_steps(&mut s, Started, 0.0, 40.0, false), 0);
+        let total: i32 = (0..12).map(|_| super::scroll_steps(&mut s, Moved, 0.25, 40.0, false)).sum();
         assert_eq!(total, 3, "twelve quarter lines: not twelve lines");
-        assert_eq!(super::scroll_steps(&mut s, Started, 0.0, 40.0), 0);
-        assert_eq!(super::scroll_steps(&mut s, Moved, -0.5, 40.0), 0, "a new gesture forgets the last one's leftover");
-        assert_eq!(super::scroll_steps(&mut s, Moved, -0.6, 40.0), -1);
+        assert_eq!(super::scroll_steps(&mut s, Started, 0.0, 40.0, false), 0);
+        assert_eq!(super::scroll_steps(&mut s, Moved, -0.5, 40.0, false), 0, "a new gesture forgets the last one's leftover");
+        assert_eq!(super::scroll_steps(&mut s, Moved, -0.6, 40.0, false), -1);
+    }
+
+    #[test]
+    fn with_whole_turns_turning_back_takes_a_whole_line() {
+        use gpui::TouchPhase::*;
+        let mut s = 0.0;
+        assert_eq!(super::scroll_steps(&mut s, Started, 0.0, 40.0, true), 0);
+        assert_eq!(super::scroll_steps(&mut s, Moved, 1.3, 40.0, true), 1);
+        assert_eq!(super::scroll_steps(&mut s, Moved, -0.4, 40.0, true), 0, "a small turn back sends nothing");
+        // Without whole turns, it is already a step back.
+        let mut running = 1.3;
+        assert_eq!(super::scroll_steps(&mut running, Moved, -0.4, 40.0, false), -1);
+        assert_eq!(super::scroll_steps(&mut s, Moved, 0.5, 40.0, true), 0);
+        assert_eq!(super::scroll_steps(&mut s, Moved, -1.5, 40.0, true), -1, "a whole line back does");
+        // Picking up from the running total of a gesture that started without them.
+        s = 3.4;
+        assert_eq!(super::scroll_steps(&mut s, Moved, 0.7, 40.0, true), 1);
+        assert!((s - 0.1).abs() < 1e-5);
     }
 
     #[test]
@@ -5761,10 +5791,10 @@ mod tests {
             (point(0.0, -20.0), b"\x1b[<65;2;2M".as_slice()),
             (point(-10.0, 20.0), b"\x1b[<64;2;2M\x1b[<67;2;2M".as_slice()),
         ] {
-            let steps = super::scroll_delta_steps(&mut scrolled, ScrollDelta::Pixels(point(px(delta.x), px(delta.y))), TouchPhase::Moved, cell, 80, 24, 1.0);
+            let steps = super::scroll_delta_steps(&mut scrolled, ScrollDelta::Pixels(point(px(delta.x), px(delta.y))), TouchPhase::Moved, cell, 80, 24, 1.0, false);
             assert_eq!(super::scroll_mouse_bytes(&mut vt, steps, Modifiers::default(), 15.0, 25.0, (80, 24, 10.0, 20.0)), expected);
         }
-        let steps = super::scroll_delta_steps(&mut scrolled, ScrollDelta::Lines(point(1.0, -1.0)), TouchPhase::Moved, cell, 80, 24, 1.0);
+        let steps = super::scroll_delta_steps(&mut scrolled, ScrollDelta::Lines(point(1.0, -1.0)), TouchPhase::Moved, cell, 80, 24, 1.0, false);
         let count = if cfg!(target_os = "macos") { 3 } else { 1 };
         assert_eq!(steps, point(1, -count));
         assert_eq!(super::scroll_mouse_bytes(&mut vt, steps, Modifiers::default(), 15.0, 25.0, (80, 24, 10.0, 20.0)), [b"\x1b[<65;2;2M".repeat(count as usize), b"\x1b[<66;2;2M".to_vec()].concat());
@@ -5774,7 +5804,7 @@ mod tests {
     fn scroll_axes_accumulate_independently_and_reset_together() {
         use gpui::{point, px, size, ScrollDelta, TouchPhase::*};
         let mut scrolled = point(0.0, 0.0);
-        let mut steps = |phase, x, y| super::scroll_delta_steps(&mut scrolled, ScrollDelta::Pixels(point(px(x), px(y))), phase, size(px(10.0), px(20.0)), 80, 24, 1.0);
+        let mut steps = |phase, x, y| super::scroll_delta_steps(&mut scrolled, ScrollDelta::Pixels(point(px(x), px(y))), phase, size(px(10.0), px(20.0)), 80, 24, 1.0, false);
         assert_eq!(steps(Moved, 6.0, 8.0), point(0, 0));
         assert_eq!(steps(Moved, 5.0, 8.0), point(1, 0));
         assert_eq!(steps(Moved, 0.0, 8.0), point(0, 1));

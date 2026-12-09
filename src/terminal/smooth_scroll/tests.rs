@@ -190,6 +190,47 @@ fn the_first_step_after_turning_around_is_not_promised() {
     s.input(1, 0.0, false, at(t));
     assert!(s.pending.is_empty());
     assert!(s.frame(&p.screen(), at(t + 200)).is_none());
+    // After a pause the turn is answered (Claude Code: about 1.5 s).
+    let t = t + 2000;
+    s.input(-1, 0.0, false, at(t));
+    assert_eq!(s.pending.len(), 1);
+}
+
+#[test]
+fn a_small_turn_back_on_a_trackpad_stays_where_it_is() {
+    let at = clock();
+    let mut p = Program::new(100, 10);
+    let mut s = SmoothScroll::default();
+    // Up through the text, then down two rows: lines are known both ways.
+    let mut t = learn(&mut p, &mut s, &at, 0, 4) + 2000;
+    for _ in 0..2 {
+        s.input(1, 0.0, false, at(t));
+        p.scroll(1);
+        s.frame(&p.screen(), at(t + 5));
+        t += 300;
+    }
+    while s.busy(at(t)) {
+        t += 16;
+        s.frame(&p.screen(), at(t));
+    }
+    // Back up part of a row, toward a step the program would ignore.
+    s.input(0, -0.6, true, at(t));
+    assert!(s.frame(&p.screen(), at(t + 1)).is_none(), "the picture stays");
+    // On down again: the picture follows.
+    s.input(0, 0.4, true, at(t + 20));
+    let down = s.frame(&p.screen(), at(t + 21)).expect("part of a row down");
+    assert!((down.tops[0] + 0.4).abs() < 1e-5);
+    // Up past where it started: the picture follows back to the frame and
+    // stays there; a whole row up sends the step that is ignored.
+    s.input(0, -0.3, true, at(t + 30));
+    assert!(s.frame(&p.screen(), at(t + 31)).is_none());
+    s.input(-1, 0.0, true, at(t + 40));
+    assert!(s.pending.is_empty());
+    assert!(s.frame(&p.screen(), at(t + 41)).is_none(), "no jump");
+    // Further up, toward the next step, which is answered: the picture follows.
+    s.input(0, -0.5, true, at(t + 60));
+    s.frame(&p.screen(), at(t + 61));
+    assert!(s.target(at(t + 61)) < 0.0);
 }
 
 #[test]
@@ -231,7 +272,8 @@ fn a_trackpad_moves_part_of_a_row_then_eases_back_when_it_stops() {
     let at = clock();
     let mut p = Program::new(100, 10);
     let mut s = SmoothScroll::default();
-    let t = learn(&mut p, &mut s, &at, 0, 4) + 1000;
+    // Long enough after the last step up that a step down is answered.
+    let t = learn(&mut p, &mut s, &at, 0, 4) + 2000;
     s.frame(&p.screen(), at(t));
     s.input(0, 0.5, true, at(t));
     let half = s.frame(&p.screen(), at(t + 1)).expect("half a row down");
@@ -347,6 +389,138 @@ fn claude_code_fullscreen_recording() {
     assert!(s.frame(&rows, at(20_000)).is_none(), "ends on the program's frame");
 }
 
+/// The same program scrolled up five lines one at a time, then down seven
+/// (it drops the first after turning around), then three more at the bottom
+/// of its text, which it doesn't answer. Its frames come in parts, and it
+/// draws its sticky header and "Jump to bottom" over the text.
+#[test]
+fn claude_code_turning_around_and_at_the_bottom_recording() {
+    let log: Vec<(u64, String, String)> = serde_json::from_str(include_str!("claude_turns.json")).unwrap();
+    let at = clock();
+    let mut vt = crate::vt::Vt::new(80, 24);
+    let mut s = SmoothScroll::default();
+    let mut rows: Vec<Row> = Vec::new();
+    let (mut dir, mut picture) = (0.0, None::<f32>);
+    let mut paint = |s: &mut SmoothScroll, rows: &[Row], ms: u64, dir: f32| {
+        if let Some(shifted) = s.frame(rows, at(ms)) {
+            assert!(shifted.region.len() >= 17, "only rows {:?} move at {ms} ms", shifted.region);
+        }
+        let now = s.pos as f32 + s.shown;
+        // The recording starts at the bottom: nothing below it is ever shown.
+        assert!(now <= 0.0, "{now} rows past the bottom at {ms} ms");
+        if let Some(was) = picture.replace(now) {
+            assert!((now - was) * dir >= -0.01, "moved {} rows against the wheel at {ms} ms", now - was);
+        }
+    };
+    // The pane takes the program's frame as it paints, 120 times a second.
+    let mut tick = 0;
+    for (ms, kind, data) in log {
+        while tick + 8 <= ms {
+            tick += 8;
+            if !rows.is_empty() {
+                paint(&mut s, &rows, tick, dir);
+                assert!(!s.lines.values().any(|(_, r)| text(r).contains("Jump to bottom")), "a row drawn over the text kept as a line at {tick} ms");
+            }
+        }
+        if kind == "in" {
+            dir = if data == "up" { -1.0 } else { 1.0 };
+            s.input(dir as i32, 0.0, false, at(ms));
+            continue;
+        }
+        vt.write(&data.chars().map(|c| c as u32 as u8).collect::<Vec<u8>>());
+        rows = vt.frame().rows;
+    }
+    for _ in 0..100 {
+        tick += 8;
+        paint(&mut s, &rows, tick, dir);
+    }
+    assert_eq!(s.pos, 0, "back at the bottom");
+    assert!(s.frame(&rows, at(tick + 5000)).is_none(), "ends on the program's frame");
+}
+
+#[test]
+fn a_frame_that_arrives_in_parts_is_one_move() {
+    let at = clock();
+    let mut p = Program::new(100, 10);
+    let mut s = SmoothScroll::default();
+    let t = learn(&mut p, &mut s, &at, 0, 3) + 300;
+    let (before, pos) = (p.screen(), s.pos);
+    s.input(-1, 0.0, false, at(t));
+    p.scroll(-1);
+    let after = p.screen();
+    // The top rows of the move first, the rest a moment later.
+    let part: Vec<Row> = after[..7].iter().chain(&before[7..]).cloned().collect();
+    s.frame(&part, at(t + 5));
+    assert_eq!((s.pos, s.region.clone()), (pos - 1, Some(0..7)), "the top part moved");
+    s.frame(&after, at(t + 6));
+    assert_eq!(s.pos, pos - 1, "one line, not two");
+    assert_eq!(s.region, Some(0..10));
+    for y in 0..10 {
+        assert!(Rc::ptr_eq(&s.lines[&(s.pos + y as i64)].1, &after[y]), "row {y}");
+    }
+}
+
+#[test]
+fn a_sticky_header_is_not_kept_as_a_line_once_it_stayed_put() {
+    let at = clock();
+    let mut p = Program::new(100, 10);
+    p.header = true;
+    let mut s = SmoothScroll::default();
+    // Up from the bottom, where the header shows, and back down.
+    let mut t = learn(&mut p, &mut s, &at, 0, 3) + 2000;
+    for _ in 0..3 {
+        s.input(1, 0.0, false, at(t));
+        p.scroll(1);
+        s.frame(&p.screen(), at(t + 5));
+        t += 300;
+    }
+    assert_eq!(s.region, Some(0..10), "at the bottom the text fills the rows the header left");
+    // Up again: the header is known by now.
+    t += 2000;
+    s.input(-1, 0.0, false, at(t));
+    p.scroll(-1);
+    s.frame(&p.screen(), at(t + 5));
+    assert_eq!(s.region, Some(1..10));
+    assert!(!s.lines.values().any(|(_, r)| text(r) == "> the prompt"));
+}
+
+#[test]
+fn past_where_the_program_stopped_nothing_is_promised() {
+    let at = clock();
+    let mut p = Program::new(100, 10);
+    let mut s = SmoothScroll::default();
+    let mut t = learn(&mut p, &mut s, &at, 0, 3) + 2000;
+    for _ in 0..3 {
+        s.input(1, 0.0, false, at(t));
+        p.scroll(1);
+        s.frame(&p.screen(), at(t + 5));
+        t += 300;
+    }
+    // At the bottom: a step down goes unanswered.
+    s.input(1, 0.0, false, at(t));
+    while s.busy(at(t)) {
+        t += 16;
+        s.frame(&p.screen(), at(t));
+    }
+    s.input(1, 0.0, false, at(t));
+    assert_eq!(s.target(at(t)), 0.0, "the next one isn't shown");
+    // Once the program moves past it again, steps show as before.
+    t += 2000;
+    s.input(-1, 0.0, false, at(t));
+    p.scroll(-1);
+    s.frame(&p.screen(), at(t + 5));
+    t += 2000;
+    s.input(1, 0.0, false, at(t));
+    assert_eq!(s.target(at(t)), 1.0);
+}
+
+#[test]
+fn a_space_written_and_a_cell_cleared_look_the_same() {
+    let mut cleared = row("abc");
+    Rc::make_mut(&mut cleared)[1].text = " ".into();
+    assert_eq!(row_hash(&cleared), row_hash(&row("a c")));
+}
+
 #[test]
 fn a_slow_link_is_learned_from_late_replies() {
     let at = clock();
@@ -375,3 +549,141 @@ fn a_slow_link_is_learned_from_late_replies() {
     assert_eq!(shown_line(&s), before, "the reply changes nothing on screen");
     assert!(s.pending.is_empty());
 }
+
+/// Prints how a recording (`SMOOTH_REPLAY=<file>`) plays: each frame, what
+/// moved, and what the pane would paint at 60 frames a second.
+#[test]
+#[ignore = "a tool: SMOOTH_REPLAY=<recording> cargo test -- --ignored replay_a_recording --nocapture"]
+fn replay_a_recording() {
+    let path = std::env::var("SMOOTH_REPLAY").unwrap();
+    let (cols, rows_n): (u16, u16) = std::env::var("SMOOTH_SIZE").ok().and_then(|s| s.split_once('x').map(|(c, r)| (c.parse().unwrap(), r.parse().unwrap()))).unwrap_or((80, 24));
+    let log: Vec<(u64, String, String)> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let at = clock();
+    let mut vt = crate::vt::Vt::new(cols, rows_n);
+    let mut s = SmoothScroll::default();
+    let mut rows: Vec<Row> = Vec::new();
+    let mark = |r: &Row| if r.iter().any(|c| c.bg.is_some()) { '#' } else { ' ' };
+    let mut tick = 0;
+    let paint = |s: &mut SmoothScroll, rows: &[Row], ms: u64| {
+        let shifted = s.frame(rows, at(ms));
+        let top = s.region.clone().map(|r| r.start).unwrap_or(0);
+        let painted = shifted.as_ref().map_or_else(|| text(&rows[top]), |sh| text(&sh.rows[top]));
+        format!("shown {:+.2} target {:+.2} pending {} region {:?} pos {} | {}", s.shown, s.target(at(ms)), s.pending.len(), s.region, s.pos, painted.chars().take(50).collect::<String>())
+    };
+    for (ms, dir, data) in log {
+        while !rows.is_empty() && tick + 16 < ms {
+            tick += 16;
+            println!("{tick:6}   paint {}", paint(&mut s, &rows, tick));
+        }
+        if dir == "in" {
+            match data.as_str() {
+                "up" => s.input(-1, 0.0, false, at(ms)),
+                "down" => s.input(1, 0.0, false, at(ms)),
+                _ => {}
+            }
+            println!("{ms:6} >>> {data}");
+            continue;
+        }
+        vt.write(&data.chars().map(|c| c as u32 as u8).collect::<Vec<u8>>());
+        let new = vt.frame().rows;
+        if new.len() == rows.len() && new.iter().zip(&rows).all(|(a, b)| Rc::ptr_eq(a, b)) {
+            continue;
+        }
+        let change = detect(&hashes(&rows), &hashes(&new), s.region.as_ref());
+        rows = new;
+        let known: Vec<(i64, u64, String)> = s.lines.iter().map(|(&k, (h, r))| (k, *h, text(r))).collect();
+        let line = paint(&mut s, &rows, ms);
+        // Lines whose content changed: a program redrawing its text, or a move miscounted.
+        let rewritten = known.iter().filter(|(k, h, was)| {
+            let now = s.lines.get(k).filter(|&&(n, _)| n != *h);
+            if let Some((_, r)) = now.filter(|_| std::env::var("SMOOTH_REWRITES").is_ok()) {
+                println!("         line {k}: {:?} -> {:?}", was.chars().take(40).collect::<String>(), text(r).chars().take(40).collect::<String>());
+            }
+            now.is_some()
+        }).count();
+        println!("{ms:6} frame {change:?} rewrote {rewritten} -> {line}");
+        if let Ok(find) = std::env::var("SMOOTH_FIND") {
+            let found: Vec<i64> = s.lines.iter().filter(|(_, (_, r))| text(r).contains(&find)).map(|(&k, _)| k).collect();
+            if !found.is_empty() {
+                println!("         {find:?} stored as lines {found:?}");
+            }
+        }
+        if std::env::var("SMOOTH_ROWS").is_ok() {
+            for (y, r) in rows.iter().enumerate() {
+                let t = text(r);
+                println!("         {y:2}{}|{}", mark(r), t.chars().take(70).collect::<String>());
+            }
+        }
+    }
+}
+
+/// How a recording with trackpad gestures (`SMOOTH_REPLAY=<file>`, made with
+/// rec2.py's "finger" steps) looks at 120 frames a second: how far the
+/// picture moved against the finger, and how far apart from it.
+#[test]
+#[ignore = "a tool: SMOOTH_REPLAY=<recording> cargo test -- --ignored measure_a_recording --nocapture"]
+fn measure_a_recording() {
+    let path = std::env::var("SMOOTH_REPLAY").unwrap();
+    let log: Vec<(u64, String, String)> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let at = clock();
+    let mut vt = crate::vt::Vt::new(80, 24);
+    let mut s = SmoothScroll::default();
+    let mut rows: Vec<Row> = Vec::new();
+    let (mut finger, mut tick) = (0.0f32, 0u64);
+    let mut last: Option<(f32, f32)> = None;
+    let mut gesture = 0;
+    let mut live = false;
+    // The furthest down the program went, and the picture.
+    let (mut bottom, mut deepest) = (i64::MIN, f32::MIN);
+    let (mut against, mut apart, mut worst, mut ticks) = (0.0f32, 0.0f32, 0.0f32, 0);
+    for (ms, dir, data) in log {
+        while !rows.is_empty() && tick + 8 < ms {
+            tick += 8;
+            s.frame(&rows, at(tick));
+            let picture = s.pos as f32 + s.shown;
+            (bottom, deepest) = (bottom.max(s.pos), deepest.max(picture));
+            if let Some((p0, f0)) = last.filter(|_| live) {
+                let (dp, df) = (picture - p0, finger - f0);
+                if df.abs() > 0.001 && dp * df < 0.0 {
+                    against += dp.abs();
+                }
+                apart += (dp - df).abs();
+                worst = worst.max((dp - df).abs());
+                ticks += 1;
+                if std::env::var("SMOOTH_TRACE").is_ok() {
+                    println!("{tick:6} finger {finger:+7.2} picture {picture:+7.2} shown {:+.2} pending {}", s.shown, s.pending.len());
+                }
+            }
+            last = Some((picture, finger));
+        }
+        if dir == "in" {
+            let parts: Vec<&str> = data.split(' ').collect();
+            match parts.as_slice() {
+                ["finger", "start"] => {
+                    (finger, live) = (0.0, true);
+                    gesture += 1;
+                    last = None;
+                }
+                ["finger", "end"] => {
+                    live = false;
+                    println!("gesture {gesture}: against the finger {against:.2} rows, apart from its motion {apart:.2} rows, worst frame {worst:.2} rows, {ticks} frames; {:+.2} rows left to settle", s.shown);
+                    (against, apart, worst, ticks) = (0.0, 0.0, 0.0, 0);
+                }
+                ["finger", total, sent, n] => {
+                    let (total, sent, n): (f32, i64, i32) = (total.parse().unwrap(), sent.parse().unwrap(), n.parse().unwrap());
+                    finger = -total;
+                    s.input(-n, -(total - sent as f32), true, at(ms));
+                }
+                ["up"] => s.input(-1, 0.0, false, at(ms)),
+                ["down"] => s.input(1, 0.0, false, at(ms)),
+                _ => {}
+            }
+            continue;
+        }
+        vt.write(&data.chars().map(|c| c as u32 as u8).collect::<Vec<u8>>());
+        rows = vt.frame().rows;
+        s.frame(&rows, at(ms));
+    }
+    println!("ends {:+.2} rows from the program's frame; the picture went {:.2} rows past the program's furthest down", s.shown, deepest - bottom as f32);
+}
+

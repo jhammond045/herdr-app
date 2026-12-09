@@ -31,6 +31,14 @@ const EASE: Duration = Duration::from_millis(40);
 const SETTLED: f32 = 0.02;
 /// How long a given-up step can still be answered late.
 const LATE: Duration = Duration::from_secs(2);
+/// Claude Code ignores the first event after a turn of direction this soon
+/// after the event before it (as trackpad jitter); measured 1.43 s ignored,
+/// 1.51 s answered.
+const TURN: Duration = Duration::from_millis(1450);
+/// A frame can arrive in parts: the top of a move first, the rest a moment
+/// later. Within this long, a frame is also compared with the one before
+/// the latest change.
+const TORN: Duration = Duration::from_millis(50);
 /// Lines kept on each side of the view.
 const KEEP_LINES: i64 = 2000;
 /// The furthest a prediction looks into known lines.
@@ -86,6 +94,16 @@ pub struct SmoothScroll {
     /// tells how slow the program (or the link to it) is.
     given_up: VecDeque<(Instant, i8)>,
     last_dir: i8,
+    last_step_at: Option<Instant>,
+    /// The frame before the latest change (its rows, hashes and place), and
+    /// when it changed: a torn frame's rest is compared with it.
+    before_change: Option<(Instant, Vec<Row>, Vec<(u64, bool)>, i64)>,
+    /// Where the program stopped answering steps up and down (the top and the
+    /// bottom of its text, as `pos`), until it moves past them.
+    ends: (Option<i64>, Option<i64>),
+    /// Rows above the region that stayed put while it moved, by screen row:
+    /// drawn over the text (Claude Code's sticky header), not part of it.
+    fixed: Vec<Option<u64>>,
     /// A trackpad's progress toward its next step, in lines (down positive).
     fraction: f32,
     input_at: Option<Instant>,
@@ -110,13 +128,13 @@ impl SmoothScroll {
         self.input_at = Some(now);
         let dir = steps.signum() as i8;
         for _ in 0..steps.unsigned_abs() {
-            // Claude Code ignores the first event after a change of direction
-            // (trackpad jitter): don't promise it.
-            let reversal = self.last_dir != 0 && self.last_dir != dir;
-            self.last_dir = dir;
-            if !reversal {
+            // Claude Code ignores the first event after a quick turn: don't
+            // promise it.
+            if !self.turning(dir, now) {
                 self.pending.push_back((now, dir));
             }
+            self.last_dir = dir;
+            self.last_step_at = Some(now);
         }
         self.fraction = fraction;
         if precise {
@@ -129,6 +147,18 @@ impl SmoothScroll {
     pub fn frame(&mut self, rows: &[Row], now: Instant) -> Option<Shifted> {
         self.observe(rows, now);
         self.view(rows, now)
+    }
+
+    /// Whether the scroll region is known: the program has been seen moving
+    /// its text.
+    pub fn tracking(&self) -> bool {
+        self.region.is_some()
+    }
+
+    /// Whether a step `dir` (down positive) now would be the first after a
+    /// quick turn, which the program ignores.
+    fn turning(&self, dir: i8, now: Instant) -> bool {
+        self.last_dir != 0 && dir != self.last_dir && self.last_step_at.is_some_and(|at| now.saturating_duration_since(at) < TURN)
     }
 
     /// Whether the picture still has somewhere to go (paint again next frame).
@@ -150,8 +180,14 @@ impl SmoothScroll {
             return 0.0;
         }
         let steps: i32 = self.pending.iter().map(|&(_, dir)| i32::from(dir)).sum();
-        let fraction = if self.fraction_live(now) { self.fraction } else { 0.0 };
+        // Progress toward a step the program will ignore doesn't show: a
+        // small turn back stays where it is.
+        let toward = if self.fraction > 0.0 { 1 } else { -1 };
+        let fraction = if self.fraction_live(now) && !self.turning(toward, now) { self.fraction } else { 0.0 };
         let (above, below) = self.known();
+        // Nor past where the program stopped answering.
+        let above = self.ends.0.map_or(above, |end| above.min((self.pos - end).max(0) as usize));
+        let below = self.ends.1.map_or(below, |end| below.min((end - self.pos).max(0) as usize));
         (steps as f32 + fraction).clamp(-(above as f32), below as f32)
     }
 
@@ -178,7 +214,13 @@ impl SmoothScroll {
 
     fn observe(&mut self, rows: &[Row], now: Instant) {
         let patience = self.patience();
-        while self.pending.front().is_some_and(|&(at, _)| now.saturating_duration_since(at) > patience) {
+        while let Some(&(_, dir)) = self.pending.front().filter(|&&(at, _)| now.saturating_duration_since(at) > patience) {
+            // Unanswered: the program is at the end of its text that way.
+            if dir > 0 {
+                self.ends.1 = Some(self.pos);
+            } else {
+                self.ends.0 = Some(self.pos);
+            }
             self.given_up.extend(self.pending.pop_front());
         }
         while self.given_up.front().is_some_and(|&(at, _)| now.saturating_duration_since(at) > LATE) {
@@ -198,18 +240,49 @@ impl SmoothScroll {
         }
         let hashes: Vec<(u64, bool)> = rows.iter().zip(&self.last).zip(&self.hashes).map(|((r, l), h)| if Rc::ptr_eq(r, l) { *h } else { row_hash(r) }).collect();
         let mut change = detect(&self.hashes, &hashes, self.region.as_ref());
+        let before = self.before_change.take().filter(|(at, ..)| now.saturating_duration_since(*at) < TORN);
+        let mut torn = false;
+        if let Some((_, base_rows, base, base_pos)) = &before {
+            // The rest of a frame that came in parts: compared with the frame
+            // before it started, it is one move, not a second one.
+            if let Change::Shift { k, region } = detect(base, &hashes, self.region.as_ref()) {
+                let k = (self.pos - base_pos) as isize + k;
+                torn = !matches!(change, Change::Shift { k: by, .. } if by == k);
+                if torn {
+                    // What the part stored over the lines that moved away goes back.
+                    let region = self.content(region, base);
+                    let (pos, kept) = (self.pos, self.region.replace(region.clone()));
+                    self.pos = *base_pos;
+                    self.store(base_rows, base);
+                    (self.pos, self.region) = (pos, kept);
+                    change = Change::Shift { k, region };
+                }
+            }
+        }
         if change == Change::Lost {
             change = self.relocate(&hashes);
         }
+        if let (Change::Shift { k, region }, false) = (&change, torn) {
+            if *k != 0 {
+                self.fixed.resize(hashes.len(), None);
+                for y in (0..region.start).filter(|&y| !hashes[y].1 && hashes[y] == self.hashes[y]) {
+                    self.fixed[y] = Some(hashes[y].0);
+                }
+            }
+        }
+        self.before_change = before.or_else(|| Some((now, self.last.clone(), self.hashes.clone(), self.pos)));
         match change {
             Change::Shift { k, region } => {
+                let region = self.content(region, &hashes);
                 if self.region.is_none() {
                     // The rows that just moved away were where they were.
                     self.region = Some(region.clone());
                     let previous = std::mem::take(&mut self.last);
                     self.store(&previous, &self.hashes.clone());
                 }
-                self.moved(k as i64, now);
+                if k != 0 {
+                    self.moved(k as i64, now);
+                }
                 self.region = Some(region);
             }
             Change::Same => {}
@@ -219,8 +292,12 @@ impl SmoothScroll {
                 self.region = None;
                 self.pending.clear();
                 self.shown = 0.0;
+                self.ends = (None, None);
+                self.before_change = None;
+                self.fixed.clear();
             }
         }
+        self.grow(&hashes);
         self.store(rows, &hashes);
         self.last = rows.to_vec();
         self.hashes = hashes;
@@ -230,6 +307,12 @@ impl SmoothScroll {
     /// itself went up `k` lines).
     fn moved(&mut self, k: i64, now: Instant) {
         self.pos -= k;
+        if self.ends.0.is_some_and(|end| self.pos < end) {
+            self.ends.0 = None;
+        }
+        if self.ends.1.is_some_and(|end| self.pos > end) {
+            self.ends.1 = None;
+        }
         // The view moved toward older lines when the content moved down.
         let dir: i8 = if k > 0 { -1 } else { 1 };
         let mut owed = k.unsigned_abs();
@@ -286,6 +369,35 @@ impl SmoothScroll {
         }
     }
 
+    /// Rows beside the region that show the lines known to be there move
+    /// with it too: a program can draw more of its text at the end of it
+    /// (Claude Code drops its header and its "Jump to bottom" at the bottom).
+    fn grow(&mut self, hashes: &[(u64, bool)]) {
+        let Some(region) = self.region.clone() else { return };
+        let mut region = self.content(region, hashes);
+        let fits = |y: usize| !hashes[y].1 && !self.drawn_over(y, hashes) && self.lines.get(&(self.pos + y as i64)).is_some_and(|&(h, _)| h == hashes[y].0);
+        while region.start > 0 && fits(region.start - 1) {
+            region.start -= 1;
+        }
+        while region.end < hashes.len() && fits(region.end) {
+            region.end += 1;
+        }
+        self.region = Some(region);
+    }
+
+    /// Whether screen row `y` shows a row known to be drawn over the text.
+    fn drawn_over(&self, y: usize, hashes: &[(u64, bool)]) -> bool {
+        self.fixed.get(y).copied().flatten() == Some(hashes[y].0)
+    }
+
+    /// `region` without the rows at its top drawn over the text.
+    fn content(&self, mut region: Range<usize>, hashes: &[(u64, bool)]) -> Range<usize> {
+        while region.start < region.end && self.drawn_over(region.start, hashes) {
+            region.start += 1;
+        }
+        region
+    }
+
     fn store(&mut self, rows: &[Row], hashes: &[(u64, bool)]) {
         let Some(region) = self.region.clone() else { return };
         for y in region.start..region.end.min(rows.len()) {
@@ -337,7 +449,9 @@ fn row_hash(row: &[Cell]) -> (u64, bool) {
     let mut blank = true;
     for c in row {
         let rgb = |c: crate::vt::Rgb| (c.0, c.1, c.2);
-        (c.text.as_str(), rgb(c.fg), c.bg.map(rgb), c.bold, c.italic, c.faint, c.strike, c.wide).hash(&mut h);
+        // A space written and a cell cleared look the same.
+        let text = if c.text.trim().is_empty() { "" } else { c.text.as_str() };
+        (text, rgb(c.fg), c.bg.map(rgb), c.bold, c.italic, c.faint, c.strike, c.wide).hash(&mut h);
         c.underline.as_ref().map(std::mem::discriminant).hash(&mut h);
         c.underline_color.map(rgb).hash(&mut h);
         blank &= c.text.trim().is_empty() && c.bg.is_none() && c.underline.is_none();
